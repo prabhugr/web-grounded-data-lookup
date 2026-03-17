@@ -1,0 +1,293 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Web-Grounded Data Lookup with Amazon Bedrock.
+  Serverless pipeline that takes a list of entity names, searches the web
+  for each using Nova Web Grounding, extracts structured profiles via
+  constrained decoding, and outputs clean JSON to S3.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Deployment Artifacts
+        Parameters:
+          - DeployBucketName
+          - LambdaCodeKey
+          - Boto3LayerKey
+      - Label:
+          default: Processing
+        Parameters:
+          - ModelId
+          - MaxWorkers
+          - MaxEntities
+      - Label:
+          default: Naming
+        Parameters:
+          - StackPrefix
+
+Parameters:
+  StackPrefix:
+    Type: String
+    Default: web-grounded-lookup
+    AllowedPattern: '[a-z0-9-]+'
+    ConstraintDescription: Lowercase letters, numbers, hyphens only
+
+  DeployBucketName:
+    Type: String
+    Description: S3 bucket containing Lambda code and layer zip files
+    AllowedPattern: '[a-z0-9.-]+'
+
+  LambdaCodeKey:
+    Type: String
+    Default: lambda/lambda_function.zip
+
+  Boto3LayerKey:
+    Type: String
+    Default: lambda/boto3_layer.zip
+
+  ModelId:
+    Type: String
+    Default: us.amazon.nova-premier-v1:0
+    AllowedValues:
+      - us.amazon.nova-premier-v1:0
+      - us.amazon.nova-2-lite-v1:0
+
+  MaxWorkers:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 20
+    Description: Parallel threads for Bedrock calls
+
+  MaxEntities:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    MaxValue: 500
+    Description: Max entities per file (prevents Lambda timeout)
+
+Resources:
+
+  # --- S3 Buckets ---
+  InputBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: LambdaInvokePermission
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub '${StackPrefix}-input-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: 's3:ObjectCreated:*'
+            Function: !GetAtt ProcessorFunction.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: 'input/'
+                  - Name: suffix
+                    Value: '.txt'
+      Tags:
+        - Key: Project
+          Value: !Ref StackPrefix
+
+  OutputBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub '${StackPrefix}-output-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: TransitionToIA
+            Status: Enabled
+            Prefix: 'output/'
+            Transitions:
+              - StorageClass: STANDARD_IA
+                TransitionInDays: 30
+      Tags:
+        - Key: Project
+          Value: !Ref StackPrefix
+
+  # --- IAM Role (Least Privilege) ---
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${StackPrefix}-lambda-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Sub '${StackPrefix}-policy'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: S3ReadInput
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:aws:s3:::${StackPrefix}-input-${AWS::AccountId}/*'
+              - Sid: S3WriteOutput
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub 'arn:aws:s3:::${StackPrefix}-output-${AWS::AccountId}/*'
+              # Wildcard region (*) is required for cross-region inference profiles (CRIS)
+              - Sid: BedrockInvokeModels
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                Resource:
+                  - !Sub 'arn:aws:bedrock:*::foundation-model/*'
+                  - !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*'
+              - Sid: BedrockInvokeGroundingTool
+                Effect: Allow
+                Action: bedrock:InvokeTool
+                Resource: !Sub 'arn:aws:bedrock::${AWS::AccountId}:system-tool/amazon.nova_grounding'
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${StackPrefix}-processor'
+                  - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${StackPrefix}-processor:*'
+              - Sid: XRayTracing
+                Effect: Allow
+                Action:
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                  - xray:GetSamplingRules
+                  - xray:GetSamplingTargets
+                Resource: '*'
+      Tags:
+        - Key: Project
+          Value: !Ref StackPrefix
+
+  # --- Lambda Layer ---
+  Boto3Layer:
+    Type: AWS::Lambda::LayerVersion
+    Properties:
+      LayerName: !Sub '${StackPrefix}-boto3-layer'
+      Description: Latest boto3 with Nova Web Grounding systemTool support
+      Content:
+        S3Bucket: !Ref DeployBucketName
+        S3Key: !Ref Boto3LayerKey
+      CompatibleRuntimes:
+        - python3.12
+
+  # --- Lambda Function ---
+  ProcessorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${StackPrefix}-processor'
+      Description: Processes entity names via Bedrock Nova Web Grounding with constrained decoding
+      Runtime: python3.12
+      Handler: lambda_function.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        S3Bucket: !Ref DeployBucketName
+        S3Key: !Ref LambdaCodeKey
+      Layers:
+        - !Ref Boto3Layer
+      Timeout: 900
+      MemorySize: 512
+      Environment:
+        Variables:
+          OUTPUT_BUCKET: !Sub '${StackPrefix}-output-${AWS::AccountId}'
+          MODEL_ID: !Ref ModelId
+          MAX_WORKERS: !Ref MaxWorkers
+          MAX_ENTITIES: !Ref MaxEntities
+          BEDROCK_REGION: !Ref AWS::Region
+      TracingConfig:
+        Mode: Active
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+      RecursiveLoop: Terminate
+      Tags:
+        - Key: Project
+          Value: !Ref StackPrefix
+
+  # --- Lambda Permission (S3 trigger only) ---
+  LambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt ProcessorFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub 'arn:aws:s3:::${StackPrefix}-input-${AWS::AccountId}'
+      SourceAccount: !Ref AWS::AccountId
+
+  # --- Log Group with Retention ---
+  ProcessorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${StackPrefix}-processor'
+      RetentionInDays: 30
+      Tags:
+        - Key: Project
+          Value: !Ref StackPrefix
+
+  # --- X-Ray Sampling (100% for this function) ---
+  XRaySamplingRule:
+    Type: AWS::XRay::SamplingRule
+    Properties:
+      SamplingRule:
+        RuleName: !Sub '${StackPrefix}-full-trace'
+        ResourceARN: '*'
+        Priority: 1
+        FixedRate: 1.0
+        ReservoirSize: 10
+        ServiceName: !Sub '${StackPrefix}-processor'
+        ServiceType: 'AWS::Lambda::Function'
+        Host: '*'
+        HTTPMethod: '*'
+        URLPath: '*'
+        Version: 1
+
+Outputs:
+  InputBucketName:
+    Description: Upload .txt files (one entity per line) to the input/ prefix
+    Value: !Ref InputBucket
+
+  OutputBucketName:
+    Description: Results appear in the output/ prefix
+    Value: !Ref OutputBucket
+
+  UploadCommand:
+    Description: Example - trigger processing
+    Value: !Sub 'aws s3 cp entities.txt s3://${StackPrefix}-input-${AWS::AccountId}/input/entities.txt'
+
+  CheckOutputCommand:
+    Description: Example - check results
+    Value: !Sub 'aws s3 ls s3://${StackPrefix}-output-${AWS::AccountId}/output/ --recursive'
+
+  WatchLogsCommand:
+    Description: Example - watch logs
+    Value: !Sub 'aws logs tail /aws/lambda/${StackPrefix}-processor --follow --format short'
+
+  XRayConsole:
+    Description: X-Ray traces
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/xray/home?region=${AWS::Region}#/traces'

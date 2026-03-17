@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+boto3_layer/
+*.zip
+.firecrawl/
+.env
+*.pem
+*.key
+*.secret
+generated-diagrams/
+.DS_Store
